@@ -462,7 +462,7 @@ const DEFAULT_VIEW = "display"; // Ansicht nach Anlegen/Öffnen eines Einsatzes:
   </div>
 </main>
 
-<footer>V 1.04 | &copy; FF Haselbach[BR-AT]/Stefan Oberhumer (stefan@obssys.com) | <button type="button" class="linkbtn" data-action="haftung">Haftungsausschluss</button></footer>
+<footer>V 1.05 | &copy; FF Haselbach[BR-AT]/Stefan Oberhumer (stefan@obssys.com) | <button type="button" class="linkbtn" data-action="haftung">Haftungsausschluss</button></footer>
 
 <!-- ===== Dialog: Einsatz ===== -->
 <dialog id="dlgEinsatz">
@@ -877,15 +877,62 @@ function alerts(e, t, now) {
 let audioCtx = null;
 function audio() {
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === "suspended") audioCtx.resume();
+    if (!audioCtx) {
+      // iOS: Warnton auch bei Stummschalter hörbar (Safari 17+)
+      if (navigator.audioSession) navigator.audioSession.type = "playback";
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    // "suspended" oder (iOS) "interrupted", z. B. nach Sperrbildschirm oder Anruf
+    if (audioCtx.state !== "running") audioCtx.resume().catch(() => {});
   } catch (e) { console.error(e); }
   return audioCtx;
 }
-// Browser erlauben Ton erst nach einer Benutzeraktion → beim ersten Antippen freischalten
-document.addEventListener("pointerdown", () => { if (soundOn) audio(); }, { once: true });
+// Browser erlauben Ton erst nach einer Benutzeraktion. Bei Touch zählt pointerdown nicht dazu
+// (erst pointerup/touchend/click), und nach Sperrbildschirm/App-Wechsel ist der Ton wieder
+// gesperrt → bei jeder Benutzeraktion erneut freischalten, solange er nicht läuft.
+function audioFreischalten() {
+  if (!soundOn || (audioCtx && audioCtx.state === "running")) return;
+  const ctx = audio();
+  if (!ctx) return;
+  try { // stummer Kurzton: ältere iOS-Versionen schalten erst damit frei
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    g.gain.value = 0; o.connect(g); g.connect(ctx.destination);
+    o.start(); o.stop(ctx.currentTime + .01);
+  } catch (e) { console.error(e); }
+}
+["pointerup", "touchend", "click", "keydown"].forEach(t => document.addEventListener(t, audioFreischalten, true));
+
+/* ================= Bildschirm anlassen ================= */
+// Bei ausgeschaltetem Display bremst der Browser die Timer → kein Alarm.
+// Daher Display anlassen, solange ein offener Einsatz angezeigt wird.
+let wakeLock = null, wakeLockAnfrage = false;
+function wakeLockNoetig() {
+  const e = current();
+  return !!(e && !e.closedAt && view !== "list") && document.visibilityState === "visible";
+}
+async function wakeLockPruefen() {
+  if (!("wakeLock" in navigator) || wakeLockAnfrage) return;
+  wakeLockAnfrage = true;
+  try {
+    if (wakeLockNoetig() && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      // Browser gibt die Sperre selbst frei, z. B. beim Wechsel in den Hintergrund
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+    if (!wakeLockNoetig() && wakeLock) {
+      const wl = wakeLock; wakeLock = null;
+      await wl.release();
+    }
+  } catch (err) { console.warn("Wake Lock:", err); }
+  finally { wakeLockAnfrage = false; }
+}
+document.addEventListener("visibilitychange", wakeLockPruefen);
+// manche Browser (Safari) verlangen eine Benutzeraktion
+document.addEventListener("click", wakeLockPruefen, true);
 function beep() {
   if (!soundOn) return;
+  // Vibration (Android): hilft auch bei Medienlautstärke 0; iOS kennt vibrate() nicht
+  try { if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 200]); } catch (e) { console.error(e); }
   const ctx = audio();
   if (!ctx) return;
   try {
@@ -913,6 +960,7 @@ function render() {
   $("#btnSound").textContent = soundOn ? "🔔" : "🔕";
   $("#hdrInfo").textContent = e ? `${e.bezeichnung} · ${fmtDate(e.datum)} · Beginn ${fmtTime(e.beginn)} · ${verbrauch(e)} l/min` : "Kein Einsatz gewählt";
   document.title = e ? `AS-Überwachung – ${e.bezeichnung}` : "AS-Überwachung";
+  wakeLockPruefen();
   if (view === "list") renderList();
   if (view === "einsatz") renderTable(e);
   if (view === "display") renderDisplay(e);
